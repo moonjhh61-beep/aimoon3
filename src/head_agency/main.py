@@ -396,6 +396,9 @@ class RunnerStepOutput:
     execution_result: Optional[dict] = None
 
 
+RUNNER_MAX_ATTEMPTS = 3
+
+
 ALLOWED_BUILTINS = {
     'abs': abs,
     'enumerate': enumerate,
@@ -411,6 +414,7 @@ ALLOWED_BUILTINS = {
     'range': range,
     'set': set,
     'str': str,
+    'object': object,
     'round': round,
     'sum': sum,
     'sorted': sorted,
@@ -551,7 +555,7 @@ def run_research_runner_step(
             user_request=user_request,
             request_heading=RUNNER_REQUEST_HEADING,
         )
-        context_payload_dict = {
+        base_context = {
             "original_goal": original_message,
             "current_step": step.as_dict(),
             "previous_results": accumulated_results,
@@ -559,7 +563,7 @@ def run_research_runner_step(
         current_step_payload = step.as_dict()
         derived_scope = _describe_scope_from_config(data_config)
         if data_config:
-            context_payload_dict["data_config"] = data_config
+            base_context["data_config"] = data_config
         instruction_payload = None
         if instruction and instruction.has_data():
             instruction_payload = {
@@ -573,45 +577,94 @@ def run_research_runner_step(
             if not instruction_payload.get("scope"):
                 instruction_payload["scope"] = derived_scope
         if instruction_payload:
-            context_payload_dict["instruction_metadata"] = instruction_payload
-        safe_context = _json_safe(context_payload_dict)
-        context_payload = json.dumps(safe_context, ensure_ascii=False, indent=2)
-        runner_message = (
-            "아래 JSON은 현재 실행할 스텝과 이전 결과입니다.\n"
-            "이 정보를 참고하여 코드를 생성하세요.\n" + context_payload
-        )
-        result_text = runner_agency.respond(runner_message, context=original_message)
-        print("\n[ResearchRunnerAgency]\n" + result_text)
-        parsed = _parse_json_response(result_text)
-        parsed_payload = parsed if isinstance(parsed, dict) else None
+            base_context["instruction_metadata"] = instruction_payload
 
-        execution_stdout = None
-        execution_result: Optional[Dict[str, Any]] = None
-        if not parsed_payload:
-            execution_result = {
-                "error": "Runner response was not valid JSON; skipping execution.",
-            }
-        else:
-            code = parsed_payload.get('code')
-            if code:
-                cleaned_code = _strip_code_block(code)
-                execution_stdout, execution_result = execute_runner_code(
-                    cleaned_code,
-                    step_config=data_config or {},
-                    step_payload=current_step_payload,
-                    previous_results=accumulated_results,
-                    instruction_metadata=instruction_payload,
-                )
-            else:
-                execution_result = {
-                    "error": "Runner response missing 'code' field; skipping execution.",
+        last_output: Optional[RunnerStepOutput] = None
+        last_runner_payload: Optional[Dict[str, Any]] = None
+        last_raw_response = ""
+        last_execution_stdout: Optional[str] = None
+        last_execution_result: Optional[Dict[str, Any]] = None
+
+        for attempt in range(RUNNER_MAX_ATTEMPTS):
+            attempt_context = dict(base_context)
+            attempt_context["attempt_index"] = attempt + 1
+            attempt_context["max_attempts"] = RUNNER_MAX_ATTEMPTS
+            if (
+                attempt > 0
+                and isinstance(last_execution_result, dict)
+                and last_execution_result.get("error")
+            ):
+                error_context: Dict[str, Any] = {
+                    "message": last_execution_result.get("error"),
+                    "stdout": last_execution_stdout,
                 }
-        return RunnerStepOutput(
-            raw_text=result_text,
-            data=parsed_payload,
-            execution_stdout=execution_stdout,
-            execution_result=execution_result,
-        )
+                traceback_text = last_execution_result.get("traceback")
+                if traceback_text:
+                    error_context["traceback"] = traceback_text
+                if last_runner_payload and isinstance(last_runner_payload, dict):
+                    error_context["previous_code"] = last_runner_payload.get("code")
+                    error_context["previous_summary"] = last_runner_payload.get("summary")
+                if last_raw_response:
+                    error_context["raw_response"] = last_raw_response
+                attempt_context["last_error"] = error_context
+
+            safe_context = _json_safe(attempt_context)
+            context_payload = json.dumps(safe_context, ensure_ascii=False, indent=2)
+            guidance_lines = [
+                "아래 JSON은 현재 실행할 스텝과 이전 결과입니다.",
+                "이 정보를 참고하여 코드를 생성하세요.",
+            ]
+            if attempt > 0:
+                guidance_lines.append(
+                    "재시도 중입니다. 'last_error'에 기록된 오류를 반드시 해결한 코드만 제출하세요."
+                )
+            runner_message = "\n".join(guidance_lines) + "\n" + context_payload
+
+            result_text = runner_agency.respond(runner_message, context=original_message)
+            print("\n[ResearchRunnerAgency]\n" + result_text)
+            parsed = _parse_json_response(result_text)
+            parsed_payload = parsed if isinstance(parsed, dict) else None
+
+            execution_stdout = None
+            execution_result: Optional[Dict[str, Any]] = None
+            if not parsed_payload:
+                execution_result = {
+                    "error": "Runner response was not valid JSON; skipping execution.",
+                }
+            else:
+                code = parsed_payload.get('code')
+                if code:
+                    cleaned_code = _strip_code_block(code)
+                    execution_stdout, execution_result = execute_runner_code(
+                        cleaned_code,
+                        step_config=data_config or {},
+                        step_payload=current_step_payload,
+                        previous_results=accumulated_results,
+                        instruction_metadata=instruction_payload,
+                    )
+                else:
+                    execution_result = {
+                        "error": "Runner response missing 'code' field; skipping execution.",
+                    }
+
+            output = RunnerStepOutput(
+                raw_text=result_text,
+                data=parsed_payload,
+                execution_stdout=execution_stdout,
+                execution_result=execution_result,
+            )
+
+            last_output = output
+            last_runner_payload = parsed_payload
+            last_raw_response = result_text
+            last_execution_stdout = execution_stdout
+            last_execution_result = execution_result
+
+            has_error = isinstance(execution_result, dict) and execution_result.get("error")
+            if not has_error:
+                return output
+
+        return last_output
     except Exception as exc:  # pragma: no cover - runtime safety net
         print(
             f"[HeadAgency] Failed to run ResearchRunnerAgency branch: {exc}",
