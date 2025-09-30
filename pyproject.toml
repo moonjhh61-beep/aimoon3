@@ -14,12 +14,14 @@ dependencies = [
     "pandas>=2.0",
     "pyarrow>=14.0",
     "numpy>=1.26",
+    "requests>=2.31",
 ]
 
 [project.scripts]
 head-agency = "head_agency.main:main"
 research-agency = "research_agency.main:main"
 backtest-agency = "backtest_agency.main:main"
+backtest-runner-agency = "backtest_runner_agency.main:main"
 research-runner-agency = "research_runner_agency.main:main"
 research-summary-agency = "research_summary_agency.main:main"
 

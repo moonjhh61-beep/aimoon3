@@ -1,0 +1,25 @@
+{
+  "factor_name": "funding_carry",
+  "backtest_period": {
+    "start": "2024-01-01 01:00:00",
+    "end": "2025-01-31 23:00:00",
+    "days": 396.9583333333333
+  },
+  "performance": {
+    "total_return": 34.70062529630327,
+    "sharpe_ratio": 1.5463771682266456,
+    "max_drawdown": -10.298701091547063,
+    "win_rate": 51.63220321192401,
+    "calmar_ratio": 3.059478046703069
+  },
+  "trading": {
+    "total_trades": 0,
+    "avg_trades_per_day": 0.0
+  },
+  "funding": {
+    "total_paid": 1058175.2761023496,
+    "total_received": 2139945.539997939,
+    "net_funding": 1081770.2638955894,
+    "impact_pct": 10.817702638955893
+  }
+}

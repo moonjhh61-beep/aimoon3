@@ -13,7 +13,7 @@ import sys
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .agency import HeadAgency, HeadAgencyConfig
 from .cli_args import add_key_env_argument, add_user_request_arguments
@@ -397,6 +397,7 @@ class RunnerStepOutput:
 
 
 RUNNER_MAX_ATTEMPTS = 3
+BACKTEST_MAX_ATTEMPTS = 3
 
 
 ALLOWED_BUILTINS = {
@@ -480,6 +481,391 @@ def execute_runner_code(
     result_dict = _coerce_to_dict(result_obj)
     return buffer.getvalue(), result_dict
 
+
+def execute_backtest_code(
+    code: str,
+    *,
+    user_message: Optional[str] = None,
+) -> Tuple[str, Optional[dict], Optional[dict]]:
+    """Execute *code* produced by BacktestAgency and return the raw result dict."""
+
+    env_globals: Dict[str, Any] = {
+        '__builtins__': ALLOWED_BUILTINS,
+        'globals': lambda: env_globals,
+        'load_dataset': load_dataset,
+        'pd': pd,
+        'np': np,
+        'json': json,
+        'result': None,
+        'user_message': user_message or "",
+    }
+    if not hasattr(pd.Series, "iteritems"):
+        setattr(pd.Series, "iteritems", pd.Series.items)  # pandas>=2 compatibility
+    env_locals: Dict[str, Any] = {}
+    buffer = io.StringIO()
+    original_tz_localize = pd.DatetimeIndex.tz_localize
+    original_series_tz_localize = pd.Series.tz_localize
+
+    def _safe_tz_localize(self, tz=None, *args, **kwargs):
+        if tz is not None and getattr(self, 'tz', None) is not None:
+            return self.tz_convert(tz)
+        return original_tz_localize(self, tz, *args, **kwargs)
+
+    pd.DatetimeIndex.tz_localize = _safe_tz_localize  # type: ignore[assignment]
+    def _safe_series_tz_localize(series, tz=None, *args, **kwargs):
+        index = series.index
+        if isinstance(index, pd.DatetimeIndex) and tz is not None:
+            if getattr(index, 'tz', None) is not None:
+                new_index = index.tz_convert(tz)
+            else:
+                new_index = index.tz_localize(tz, *args, **kwargs)
+            return series.set_axis(new_index)
+        return original_series_tz_localize(series, tz, *args, **kwargs)
+
+    pd.Series.tz_localize = _safe_series_tz_localize  # type: ignore[assignment]
+    try:
+        with contextlib.redirect_stdout(buffer):
+            exec(code, env_globals, env_locals)
+    except Exception as exc:  # pragma: no cover - safeguard
+        trace = traceback.format_exc()
+        error_payload = {'error': str(exc), 'traceback': trace}
+        return buffer.getvalue(), None, error_payload
+    finally:
+        pd.DatetimeIndex.tz_localize = original_tz_localize  # type: ignore[assignment]
+        pd.Series.tz_localize = original_series_tz_localize  # type: ignore[assignment]
+
+    result_obj = env_locals.get('result') if 'result' in env_locals else env_globals.get('result')
+    if result_obj is None:
+        return buffer.getvalue(), None, {'error': "코드가 'result' 변수를 생성하지 않았습니다."}
+    if not isinstance(result_obj, dict):
+        return buffer.getvalue(), None, {
+            'error': f"'result' 변수가 dict 타입이 아닙니다 (type={type(result_obj).__name__})."
+        }
+    return buffer.getvalue(), result_obj, None
+
+
+def _format_backtest_summary(
+    *,
+    stats: Optional[Mapping[str, Any]],
+    funding: Optional[Mapping[str, Any]],
+    parameters: Mapping[str, Any],
+) -> str:
+    lines: list[str] = []
+    strategy_name = parameters.get('strategy_name') or 'strategy'
+    lines.append(f"전략: {strategy_name}")
+
+    symbols = parameters.get('symbols')
+    if symbols:
+        if isinstance(symbols, (list, tuple, set)):
+            symbols_text = ", ".join(str(sym) for sym in symbols)
+        else:
+            symbols_text = str(symbols)
+        lines.append(f"심볼: {symbols_text}")
+
+    start_date = parameters.get('start_date')
+    end_date = parameters.get('end_date')
+    if start_date or end_date:
+        lines.append(f"기간: {start_date or '?'} ~ {end_date or '?'}")
+
+    if stats:
+        def _fmt(metric: str, suffix: str = "") -> Optional[str]:
+            value = stats.get(metric) if isinstance(stats, Mapping) else None
+            if value is None:
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            suffix_text = suffix or ""
+            return f"{metric}: {number:.2f}{suffix_text}"
+
+        formatted_metrics = [
+            _fmt('Total Return [%]', '%'),
+            _fmt('Sharpe Ratio'),
+            _fmt('Max Drawdown [%]', '%'),
+            _fmt('Win Rate [%]', '%'),
+        ]
+        for metric_line in formatted_metrics:
+            if metric_line:
+                lines.append(metric_line)
+
+    if funding:
+        net_cost = funding.get('net_funding_cost')
+        impact_pct = funding.get('funding_impact_pct')
+        try:
+            net_cost_value = f"{float(net_cost):,.2f}" if net_cost is not None else None
+        except (TypeError, ValueError):
+            net_cost_value = None
+        try:
+            impact_value = f"{float(impact_pct):.2f}%" if impact_pct is not None else None
+        except (TypeError, ValueError):
+            impact_value = None
+        if net_cost_value or impact_value:
+            cost_line = "펀딩 비용: "
+            if net_cost_value:
+                cost_line += net_cost_value
+            if impact_value:
+                cost_line += f" ({impact_value})"
+            lines.append(cost_line)
+
+    return "\n".join(lines)
+
+
+def _run_backtest_sequential(
+    *,
+    weights: pd.DataFrame,
+    prices: pd.DataFrame,
+    funding_rates: Optional[pd.DataFrame],
+    funding_intervals: Optional[pd.DataFrame],
+    init_cash: float,
+    leverage: float,
+    maker_fee: float,
+    taker_fee: float,
+    slippage: float,
+    factor_name: str,
+) -> dict:
+    """Fallback execution when multiprocessing is unavailable."""
+
+    from backtest_files.core.backtest.parallel_engine import run_month_backtest
+
+    monthly_groups = weights.groupby(pd.Grouper(freq='ME'))
+    warmup_hours = 72
+    month_data_list: list[dict[str, Any]] = []
+    month_idx = 0
+    for _, month_weights in monthly_groups:
+        if month_weights.empty:
+            continue
+
+        month_start = month_weights.index[0]
+        month_end_actual = month_weights.index[-1]
+        month_str = month_end_actual.strftime('%Y-%m')
+
+        if month_idx > 0:
+            warmup_start = month_start - pd.Timedelta(hours=warmup_hours)
+            warmup_mask = (weights.index >= warmup_start) & (weights.index <= month_end_actual)
+            month_weights_with_warmup = weights[warmup_mask]
+            month_prices = prices[warmup_start:month_end_actual]
+            month_funding_rates = None
+            month_funding_intervals = None
+            if isinstance(funding_rates, pd.DataFrame):
+                mask = (funding_rates.index >= warmup_start) & (funding_rates.index <= month_end_actual)
+                month_funding_rates = funding_rates[mask]
+            if isinstance(funding_intervals, pd.DataFrame):
+                mask = (funding_intervals.index >= warmup_start) & (funding_intervals.index <= month_end_actual)
+                month_funding_intervals = funding_intervals[mask]
+        else:
+            month_weights_with_warmup = month_weights
+            month_prices = prices[month_start:month_end_actual]
+            month_funding_rates = None
+            month_funding_intervals = None
+            if isinstance(funding_rates, pd.DataFrame):
+                mask = (funding_rates.index >= month_start) & (funding_rates.index <= month_end_actual)
+                month_funding_rates = funding_rates[mask]
+            if isinstance(funding_intervals, pd.DataFrame):
+                mask = (funding_intervals.index >= month_start) & (funding_intervals.index <= month_end_actual)
+                month_funding_intervals = funding_intervals[mask]
+
+        month_data_list.append(
+            {
+                'month': month_str,
+                'weights': month_weights_with_warmup,
+                'prices': month_prices,
+                'funding_rates': month_funding_rates,
+                'funding_intervals': month_funding_intervals,
+                'factor_name': factor_name,
+                'actual_start': month_start,
+                'actual_end': month_end_actual,
+            }
+        )
+        month_idx += 1
+
+    results: list[dict[str, Any]] = []
+    for month_data in month_data_list:
+        results.append(
+            run_month_backtest(
+                month_data,
+                init_cash,
+                leverage,
+                maker_fee,
+                taker_fee,
+                slippage,
+                'fixed',
+            )
+        )
+
+    all_returns: list[pd.Series] = []
+    all_trades: list[pd.DataFrame] = []
+    all_positions: list[pd.DataFrame] = []
+    total_funding_paid = 0.0
+    total_funding_received = 0.0
+
+    for result in results:
+        all_returns.append(result['returns'])
+        if len(result['trades']) > 0:
+            all_trades.append(result['trades'])
+        if len(result['positions']) > 0:
+            all_positions.append(result['positions'])
+        funding = result.get('funding_costs')
+        if funding:
+            total_funding_paid += funding.get('total_funding_paid', 0.0)
+            total_funding_received += funding.get('total_funding_received', 0.0)
+
+    returns = pd.concat(all_returns) if all_returns else pd.Series(dtype='float64')
+    cumulative_returns = returns.cumsum()
+    equity_curve = pd.Series(
+        init_cash * (1 + cumulative_returns),
+        index=cumulative_returns.index,
+        name='Portfolio Value',
+    ) if not cumulative_returns.empty else pd.Series(dtype='float64')
+
+    trades_df = pd.concat(all_trades, ignore_index=True) if all_trades else pd.DataFrame()
+    positions_df = pd.concat(all_positions).sort_index() if all_positions else pd.DataFrame()
+
+    total_return = cumulative_returns.iloc[-1] * 100 if not cumulative_returns.empty else 0.0
+    sharpe = returns.mean() / returns.std() * np.sqrt(252 * 24) if returns.std() > 0 else 0.0
+    cum_returns_value = 1 + cumulative_returns
+    running_max = cum_returns_value.cummax() if not cum_returns_value.empty else cum_returns_value
+    drawdown = (cum_returns_value - running_max) / running_max if not running_max.empty else pd.Series(dtype='float64')
+    max_drawdown = drawdown.min() * 100 if not drawdown.empty else 0.0
+    n_days = len(returns) / 24 if len(returns) > 0 else 0
+    n_years = n_days / 365 if n_days else 0
+    annualized_return = ((1 + total_return / 100) ** (1 / n_years) - 1) * 100 if n_years > 0 else 0
+    calmar_ratio = annualized_return / abs(max_drawdown) if max_drawdown != 0 else 0.0
+    downside_returns = returns[returns < 0]
+    downside_std = downside_returns.std() if len(downside_returns) > 0 else 0
+    sortino_ratio = (returns.mean() / downside_std * np.sqrt(252 * 24)) if downside_std > 0 else np.nan
+    total_pnl = total_return / 100 * init_cash
+    avg_pnl_per_trade = total_pnl / len(trades_df) if len(trades_df) > 0 else 0.0
+
+    stats = {
+        'Total Return [%]': float(total_return),
+        'Sharpe Ratio': float(sharpe),
+        'Sortino Ratio': float(sortino_ratio) if not np.isnan(sortino_ratio) else None,
+        'Max Drawdown [%]': float(max_drawdown),
+        'Calmar Ratio': float(calmar_ratio),
+        'Win Rate [%]': float((returns > 0).sum() / len(returns) * 100) if len(returns) > 0 else 0,
+        'Total Trades': int(len(trades_df)),
+        'Avg PnL per Trade': float(avg_pnl_per_trade),
+    }
+
+    funding_costs = {
+        'total_funding_paid': total_funding_paid,
+        'total_funding_received': total_funding_received,
+        'net_funding_cost': total_funding_received - total_funding_paid,
+        'funding_impact_pct': ((total_funding_received - total_funding_paid) / init_cash) * 100,
+    }
+
+    return {
+        'returns': returns,
+        'cumulative_returns': cumulative_returns,
+        'equity_curve': equity_curve,
+        'trades': trades_df,
+        'positions': positions_df,
+        'stats': pd.Series(stats),
+        'funding_costs': funding_costs,
+        'factor_name': factor_name,
+    }
+
+
+def run_backtest_engine(backtest_inputs: dict) -> Tuple[Optional[dict], Optional[str], Optional[dict]]:
+    """Execute the local backtest engine using *backtest_inputs* produced by BacktestAgency."""
+
+    weights = backtest_inputs.get('weights')
+    prices = backtest_inputs.get('prices')
+    funding_rates = backtest_inputs.get('funding_rates')
+    funding_intervals = backtest_inputs.get('funding_intervals')
+    parameters = dict(backtest_inputs.get('parameters') or {})
+
+    if not isinstance(weights, pd.DataFrame) or weights.empty:
+        return None, None, {'error': "result['weights']가 유효한 DataFrame이어야 합니다."}
+    if not isinstance(prices, pd.DataFrame) or prices.empty:
+        return None, None, {'error': "result['prices']가 유효한 DataFrame이어야 합니다."}
+
+    if 'start_date' not in parameters and not weights.empty:
+        parameters['start_date'] = str(weights.index.min())
+    if 'end_date' not in parameters and not weights.empty:
+        parameters['end_date'] = str(weights.index.max())
+    parameters.setdefault('strategy_name', 'strategy')
+    parameters.setdefault('initial_capital', 10_000_000)
+    parameters.setdefault('leverage', 1.0)
+    parameters.setdefault('maker_fee', 0.0002)
+    parameters.setdefault('taker_fee', 0.0004)
+    parameters.setdefault('slippage', 0.0005)
+    parameters.setdefault('n_workers', 1)
+
+    def _as_float(key: str, default: float = 0.0) -> float:
+        raw = parameters.get(key, default)
+        return float(raw)
+
+    try:
+        init_cash = _as_float('initial_capital', 10_000_000)
+        leverage = _as_float('leverage', 1.0)
+        maker_fee = _as_float('maker_fee', 0.0002)
+        taker_fee = _as_float('taker_fee', 0.0004)
+        slippage = _as_float('slippage', 0.0005)
+        n_workers = int(parameters.get('n_workers', 1))
+        n_workers = max(1, n_workers)
+    except (TypeError, ValueError) as exc:
+        return None, None, {'error': f"백테스트 파라미터 변환 오류: {exc}"}
+
+    factor_name = str(parameters.get('strategy_name', 'strategy'))
+    output_dir = parameters.get('output_dir')
+    auto_save = bool(parameters.get('auto_save', False))
+
+    backtest_root = Path(__file__).resolve().parents[2] / "backtest_files"
+    if str(backtest_root) not in sys.path:
+        sys.path.insert(0, str(backtest_root))
+
+    try:
+        from backtest_files.core.backtest.parallel_engine import run_simple_parallel_backtest
+
+        engine_results = run_simple_parallel_backtest(
+            weights=weights,
+            prices=prices,
+            funding_rates=funding_rates if isinstance(funding_rates, pd.DataFrame) else None,
+            funding_intervals=funding_intervals if isinstance(funding_intervals, pd.DataFrame) else None,
+            init_cash=init_cash,
+            leverage=leverage,
+            maker_fee=maker_fee,
+            taker_fee=taker_fee,
+            slippage=slippage,
+            n_workers=n_workers,
+            factor_name=factor_name,
+            output_dir=output_dir,
+            auto_save=auto_save,
+        )
+    except PermissionError as exc:
+        engine_results = _run_backtest_sequential(
+            weights=weights,
+            prices=prices,
+            funding_rates=funding_rates,
+            funding_intervals=funding_intervals,
+            init_cash=init_cash,
+            leverage=leverage,
+            maker_fee=maker_fee,
+            taker_fee=taker_fee,
+            slippage=slippage,
+            factor_name=factor_name,
+        )
+    except Exception as exc:  # pragma: no cover - runtime safeguard
+        trace = traceback.format_exc()
+        return None, None, {'error': str(exc), 'traceback': trace}
+
+    stats = None
+    raw_stats = engine_results.get('stats') if isinstance(engine_results, dict) else None
+    if isinstance(raw_stats, pd.Series):
+        stats = raw_stats.to_dict()
+    elif isinstance(raw_stats, Mapping):
+        stats = dict(raw_stats)
+
+    funding = engine_results.get('funding_costs') if isinstance(engine_results, dict) else None
+    summary_text = _format_backtest_summary(
+        stats=stats,
+        funding=funding if isinstance(funding, Mapping) else None,
+        parameters=parameters,
+    )
+    return engine_results, summary_text, None
+
 def run_research_branch(
     *,
     original_message: str,
@@ -552,6 +938,7 @@ def run_research_runner_step(
             key_env=key_env,
             temperature=temperature,
             model=model,
+            provider=os.getenv("RESEARCH_RUNNER_PROVIDER", "grok"),
             user_request=user_request,
             request_heading=RUNNER_REQUEST_HEADING,
         )
@@ -742,9 +1129,144 @@ def run_backtest_branch(
             user_request=user_request,
             request_heading=BACKTEST_REQUEST_HEADING,
         )
-        result = backtest_agency.respond(head_response, context=original_message)
-        print("\n[BacktestAgency]\n" + result)
-        return result
+        backtest_instruction = _parse_json_response(head_response)
+        if isinstance(backtest_instruction, dict):
+            payload = dict(backtest_instruction)
+        else:
+            payload = {"raw_instruction": head_response}
+
+        payload.setdefault("original_goal", original_message)
+
+        last_error_info: Optional[Dict[str, Any]] = None
+        final_text: Optional[str] = None
+
+        for attempt in range(BACKTEST_MAX_ATTEMPTS):
+            attempt_payload = dict(payload)
+            attempt_payload['attempt_index'] = attempt + 1
+            attempt_payload['max_attempts'] = BACKTEST_MAX_ATTEMPTS
+            if last_error_info:
+                attempt_payload['last_error'] = last_error_info
+
+            message_text = json.dumps(attempt_payload, ensure_ascii=False, indent=2)
+            result = backtest_agency.respond(message_text, context=original_message)
+            print("\n[BacktestAgency]\n" + result)
+
+            parsed = _parse_json_response(result)
+            final_text = result
+
+            if not isinstance(parsed, dict):
+                last_error_info = {
+                    'stage': 'response_format',
+                    'error': 'BacktestAgency 응답이 JSON 형식이 아닙니다.',
+                    'raw_response': result,
+                }
+                continue
+
+            summary_field = parsed.get('summary')
+            summary_lines: List[str] = []
+            if isinstance(summary_field, list):
+                summary_lines = [str(item).strip() for item in summary_field if str(item).strip()]
+            elif isinstance(summary_field, str) and summary_field.strip():
+                summary_lines = [summary_field.strip()]
+
+            execution_plan = parsed.get('execution_plan')
+            code_block = parsed.get('code')
+
+            code_stdout = ""
+            plan_dict: Optional[dict] = None
+            code_error: Optional[dict] = None
+            engine_summary: Optional[str] = None
+            engine_error: Optional[dict] = None
+
+            if isinstance(code_block, str) and code_block.strip():
+                cleaned_code = _strip_code_block(code_block)
+                code_stdout, plan_dict, code_error = execute_backtest_code(
+                    cleaned_code,
+                    user_message=message_text,
+                )
+                if plan_dict and not code_error:
+                    if 'error' in plan_dict and plan_dict['error']:
+                        code_error = {'error': str(plan_dict['error'])}
+                    else:
+                        _, engine_summary, engine_error = run_backtest_engine(plan_dict)
+
+            sections: List[str] = []
+            if summary_lines:
+                summary_text = "\n".join(f"- {line}" for line in summary_lines)
+                sections.append("[요약]\n" + summary_text)
+
+            if isinstance(execution_plan, str) and execution_plan.strip():
+                sections.append("[실행 계획]\n" + execution_plan.strip())
+
+            if code_stdout and code_stdout.strip():
+                stdout_lines = code_stdout.strip().splitlines()
+                max_lines = 30
+                if len(stdout_lines) > max_lines:
+                    truncated = stdout_lines[:max_lines]
+                    truncated.append(f"... (총 {len(stdout_lines)}줄 중 앞 {max_lines}줄만 표시)")
+                    code_stdout_display = "\n".join(truncated)
+                else:
+                    code_stdout_display = "\n".join(stdout_lines)
+                sections.append("[코드 로그]\n" + code_stdout_display)
+
+            if engine_summary and engine_summary.strip():
+                sections.append("[백테스트 결과]\n" + engine_summary.strip())
+
+            def _format_error(prefix: str, payload: Optional[dict]) -> None:
+                if not payload:
+                    return
+                message = str(payload.get('error') or payload)
+                traceback_text = payload.get('traceback')
+                if isinstance(traceback_text, str) and traceback_text.strip():
+                    traceback_lines = traceback_text.strip().splitlines()
+                    snippet = "\n".join(traceback_lines[:10])
+                    if len(traceback_lines) > 10:
+                        snippet += "\n... (traceback truncated)"
+                    message += f"\n{snippet}"
+                sections.append(f"[{prefix}]\n{message}")
+
+            _format_error("코드 실행 오류", code_error)
+            _format_error("백테스트 오류", engine_error)
+
+            if sections:
+                final_text = "\n\n".join(sections)
+
+            success = bool(plan_dict) and not code_error and not engine_error
+            if success:
+                if engine_summary and engine_summary.strip():
+                    print("\n[BacktestEngine]\n" + engine_summary.strip())
+                return final_text
+
+            if code_error:
+                last_error_info = {
+                    'stage': 'code_execution',
+                    'error': code_error.get('error') if isinstance(code_error, dict) else str(code_error),
+                    'stdout': code_stdout,
+                    'traceback': code_error.get('traceback') if isinstance(code_error, dict) else None,
+                    'raw_response': result,
+                    'summary': summary_lines,
+                    'execution_plan': execution_plan,
+                }
+            elif engine_error:
+                last_error_info = {
+                    'stage': 'engine_execution',
+                    'error': engine_error.get('error') if isinstance(engine_error, dict) else str(engine_error),
+                    'traceback': engine_error.get('traceback') if isinstance(engine_error, dict) else None,
+                    'raw_response': result,
+                    'summary': summary_lines,
+                    'execution_plan': execution_plan,
+                    'engine_summary': engine_summary,
+                }
+            else:
+                last_error_info = {
+                    'stage': 'unknown',
+                    'error': '유효한 백테스트 입력을 생성하지 못했습니다.',
+                    'raw_response': result,
+                    'summary': summary_lines,
+                    'execution_plan': execution_plan,
+                }
+
+        return final_text
     except Exception as exc:  # pragma: no cover - runtime safety net
         print(
             f"[HeadAgency] Failed to run BacktestAgency branch: {exc}",

@@ -9,7 +9,9 @@ from typing import Optional
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROMPT_PATH = PROJECT_ROOT / "prompts" / "research_runner_agency_prompt.txt"
 DEFAULT_KEY_PATH = PROJECT_ROOT / "secrets" / "llm_api_key.txt"
-API_KEY_ENV_VAR = "RESEARCH_RUNNER_AGENCY_API_KEY"
+# Prefer Grok API key but fall back to the previous env var if necessary.
+API_KEY_ENV_VAR = "GROK_API_KEY"
+LEGACY_ENV_VARS = ("RESEARCH_RUNNER_AGENCY_API_KEY",)
 
 
 def read_api_key(
@@ -20,17 +22,39 @@ def read_api_key(
     """Return the API key stored in an environment variable or file."""
 
     env_name = env_var or API_KEY_ENV_VAR
-    env_value = os.getenv(env_name)
-    if env_value:
-        return env_value.strip()
+    search_order = (env_name,) + LEGACY_ENV_VARS
+    for candidate in search_order:
+        env_value = os.getenv(candidate)
+        if env_value:
+            return env_value.strip()
 
     key_path = path or DEFAULT_KEY_PATH
     if key_path.exists():
+        mapping: dict[str, str] = {}
+        fallback_value: Optional[str] = None
         with key_path.open("r", encoding="utf-8") as handle:
             for line in handle:
                 stripped = line.strip()
-                if stripped and not stripped.startswith("#"):
-                    return stripped
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if "=" in stripped:
+                    key, value = stripped.split("=", 1)
+                    key = key.strip()
+                    value = value.strip()
+                    if value:
+                        mapping[key] = value
+                elif fallback_value is None:
+                    fallback_value = stripped
+
+        if env_name in mapping:
+            return mapping[env_name]
+        for candidate in LEGACY_ENV_VARS:
+            if candidate in mapping:
+                return mapping[candidate]
+        if "GROK_API_KEY" in mapping:
+            return mapping["GROK_API_KEY"]
+        if fallback_value:
+            return fallback_value
 
     raise ValueError(
         f"No API key found. Set environment variable {env_name} or create {key_path}."

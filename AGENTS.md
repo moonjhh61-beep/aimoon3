@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `src/` holds the Python packages for each agency: `head_agency`, `research_agency`, `research_runner_agency`, and `research_summary_agency`. Reuse existing modules rather than duplicating logic across agencies.
+- `src/` holds the Python packages for each agency: `head_agency`, `research_agency`, `backtest_agency`, `backtest_runner_agency`, `research_runner_agency`, and `research_summary_agency`. Reuse existing modules rather than duplicating logic across agencies. `research_runner_agency` defaults to Grok (xAI) via `head_agency.grok_client`.
 - `prompts/` contains the system prompt templates consumed by each CLI entry point. Update these files in tandem with code that references them.
 - `binance_futures_data/` stores local parquet assets accessed via `head_agency.execution.load_dataset`. Never commit raw data dumps.
 - Virtual environment artefacts live in `.venv/` and must stay untracked; rely on `pyproject.toml` for dependency definitions.

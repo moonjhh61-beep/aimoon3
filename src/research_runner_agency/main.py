@@ -8,6 +8,7 @@ from typing import Optional
 
 from head_agency.cli_args import add_key_env_argument, add_user_request_arguments
 from head_agency.llm_client import LLMClient
+from head_agency.grok_client import GrokClient
 from head_agency.prompt_template import (
     PromptTemplateSections,
     build_request_context,
@@ -57,7 +58,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Optional model override (defaults to the client default)",
+        help="Optional model override",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("grok", "openai"),
+        default="grok",
+        help="LLM provider (default: grok)",
     )
     return parser
 
@@ -69,6 +76,7 @@ def create_agency(
     key_env: str,
     temperature: float,
     model: Optional[str],
+    provider: str,
     user_request: Optional[str] = None,
     request_heading: str = REQUEST_HEADING,
 ) -> ResearchRunnerAgency:
@@ -78,11 +86,16 @@ def create_agency(
     system_template = sections.system or ""
     render_template(system_template, context)
     api_key = read_api_key(key_path, env_var=key_env)
-    llm_client = LLMClient(api_key=api_key, agency_name="ResearchRunnerAgency")
+    if provider == "grok":
+        runner_model = model or "grok-code-fast-1"
+        llm_client = GrokClient(api_key=api_key, agency_name="ResearchRunnerAgency", model=runner_model)
+    else:
+        runner_model = model or "gpt-4.1"
+        llm_client = LLMClient(api_key=api_key, agency_name="ResearchRunnerAgency", model=runner_model)
     config = ResearchRunnerAgencyConfig(
         system_template=system_template,
         temperature=temperature,
-        model=model,
+        model=runner_model,
         user_template=sections.user,
         prompt_context=context,
     )
@@ -116,6 +129,7 @@ def main() -> None:
         key_env=args.key_env,
         temperature=args.temperature,
         model=args.model,
+        provider=args.provider,
         user_request=user_request,
     )
 
